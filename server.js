@@ -5,20 +5,64 @@ const app = express();
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const ROBLOX_COOKIE = process.env.ROBLOSECURITY || "";
+const ROBLOX_COOKIE = (
+    process.env.ROBLOSECURITY ||
+    process.env.Roblosecurity ||
+    process.env.ROBLOX_COOKIE ||
+    ""
+).trim();
 
-// Cabeçalhos padrão para falar com a API da Roblox
-function getRobloxHeaders(extra = {}) {
-    const headers = {
-        "User-Agent": "Roblox/WinInet",
+let cachedCsrfToken = "";
+
+function getPublicHeaders(extra = {}) {
+    return {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
         "Accept": "application/json",
         ...extra,
     };
+}
+
+function getAuthHeaders(extra = {}) {
+    const headers = getPublicHeaders(extra);
     if (ROBLOX_COOKIE) {
         headers["Cookie"] = `.ROBLOSECURITY=${ROBLOX_COOKIE}`;
     }
+    if (cachedCsrfToken) {
+        headers["x-csrf-token"] = cachedCsrfToken;
+    }
     return headers;
 }
+
+// Faz fetch autenticado tratando automaticamente o X-CSRF-Token da Roblox
+async function fetchRobloxAuth(url, options = {}) {
+    const opts = {
+        ...options,
+        headers: getAuthHeaders(options.headers || {}),
+    };
+
+    let response = await fetch(url, opts);
+
+    if (response.status === 403) {
+        const newToken = response.headers.get("x-csrf-token");
+        if (newToken) {
+            cachedCsrfToken = newToken;
+            opts.headers = getAuthHeaders(options.headers || {});
+            response = await fetch(url, opts);
+        }
+    }
+
+    return response;
+}
+
+// ============================================================
+// 0. STATUS -> GET / (confirma se o cookie foi carregado)
+// ============================================================
+app.get("/", (req, res) => {
+    res.json({
+        ok: true,
+        hasCookie: ROBLOX_COOKIE.length > 0,
+    });
+});
 
 // ============================================================
 // 1. PRESENCE API -> GET /presence?userIds=123,456
@@ -39,23 +83,27 @@ app.get("/presence", async (req, res) => {
             return res.json({ userPresences: [] });
         }
 
-        const response = await fetch("https://presence.roblox.com/v1/presence/users", {
+        const response = await fetchRobloxAuth("https://presence.roblox.com/v1/presence/users", {
             method: "POST",
-            headers: getRobloxHeaders({ "Content-Type": "application/json" }),
+            headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ userIds }),
         });
 
         if (!response.ok) {
-            return res.status(response.status).json({ error: "Erro na Presence API" });
+            return res.status(response.status).json({
+                error: response.status === 401
+                    ? "Cookie inválido ou expirado na Roblox (401)"
+                    : `Erro na Presence API (${response.status})`,
+            });
         }
 
         const data = await response.json();
 
-        // Converte para PascalCase conforme esperado pelo script Lua
         const userPresences = (data.userPresences || []).map((p) => ({
             UserId: p.userId,
             UserPresenceType: p.userPresenceType ?? 0,
             PlaceId: p.placeId || 0,
+            RootPlaceId: p.rootPlaceId || 0,
             GameId: p.gameId || "",
             LastLocation: p.lastLocation || "",
         }));
@@ -78,7 +126,7 @@ app.get("/user-thumbnail", async (req, res) => {
         }
 
         const url = `https://thumbnails.roblox.com/v1/users/avatar-headshot?userIds=${userId}&size=150x150&format=Png&isCircular=false`;
-        const response = await fetch(url, { headers: getRobloxHeaders() });
+        const response = await fetch(url, { headers: getPublicHeaders() });
 
         if (!response.ok) {
             return res.status(response.status).json({ error: "Erro ao buscar thumbnail" });
@@ -110,8 +158,12 @@ app.get("/servers", async (req, res) => {
             return res.status(400).json({ error: "placeId inválido" });
         }
 
-        const url = `https://games.roblox.com/v1/games/${placeId}/servers/Public?sortOrder=Asc&limit=100${cursor}`;
-        const response = await fetch(url, { headers: getRobloxHeaders() });
+        const url = `https://games.roblox.com/v1/games/${placeId}/servers/Public?sortOrder=Desc&limit=100${cursor}`;
+        let response = await fetch(url, { headers: getPublicHeaders() });
+
+        if ((response.status === 401 || response.status === 403) && ROBLOX_COOKIE) {
+            response = await fetchRobloxAuth(url, { method: "GET" });
+        }
 
         if (!response.ok) {
             return res.status(response.status).json({ error: "Erro ao listar servidores" });
@@ -146,7 +198,7 @@ app.post("/thumbnails", async (req, res) => {
 
         const response = await fetch("https://thumbnails.roblox.com/v1/batch", {
             method: "POST",
-            headers: getRobloxHeaders({ "Content-Type": "application/json" }),
+            headers: getPublicHeaders({ "Content-Type": "application/json" }),
             body: JSON.stringify(payload),
         });
 
@@ -163,5 +215,5 @@ app.post("/thumbnails", async (req, res) => {
 });
 
 app.listen(PORT, () => {
-    console.log(`Proxy rodando na porta ${PORT}. Não vá esquecer de ligar o ngrok!`);
+    console.log(`Proxy rodando na porta ${PORT}. Cookie carregado: ${ROBLOX_COOKIE.length > 0}`);
 });
