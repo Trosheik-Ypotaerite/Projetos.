@@ -5,12 +5,15 @@ const app = express();
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const ROBLOX_COOKIE = (
+const RAW_COOKIE = (
     process.env.ROBLOSECURITY ||
     process.env.Roblosecurity ||
     process.env.ROBLOX_COOKIE ||
     ""
 ).trim();
+
+// Remove prefixo ".ROBLOSECURITY=" caso tenha sido colado junto no Render
+const ROBLOX_COOKIE = RAW_COOKIE.replace(/^\.ROBLOSECURITY=/i, "").trim();
 
 let cachedCsrfToken = "";
 
@@ -33,7 +36,6 @@ function getAuthHeaders(extra = {}) {
     return headers;
 }
 
-// Faz fetch autenticado tratando automaticamente o X-CSRF-Token da Roblox
 async function fetchRobloxAuth(url, options = {}) {
     const opts = {
         ...options,
@@ -55,13 +57,33 @@ async function fetchRobloxAuth(url, options = {}) {
 }
 
 // ============================================================
-// 0. STATUS -> GET / (confirma se o cookie foi carregado)
+// 0. STATUS REAL DO COOKIE -> GET /
 // ============================================================
-app.get("/", (req, res) => {
-    res.json({
-        ok: true,
-        hasCookie: ROBLOX_COOKIE.length > 0,
-    });
+app.get("/", async (req, res) => {
+    const hasCookie = ROBLOX_COOKIE.length > 0;
+    if (!hasCookie) {
+        return res.json({ ok: true, hasCookie: false, cookieValid: false, authStatus: 0 });
+    }
+
+    try {
+        const authRes = await fetchRobloxAuth("https://users.roblox.com/v1/users/authenticated", {
+            method: "GET",
+        });
+        let username = null;
+        if (authRes.ok) {
+            const authData = await authRes.json();
+            username = authData.name || null;
+        }
+        return res.json({
+            ok: true,
+            hasCookie: true,
+            cookieValid: authRes.ok,
+            authStatus: authRes.status,
+            username,
+        });
+    } catch (err) {
+        return res.json({ ok: false, hasCookie: true, cookieValid: false, error: err.message });
+    }
 });
 
 // ============================================================
